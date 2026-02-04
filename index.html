@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hypno Tunnel</title>
+    <style>
+        body { margin: 0; background: #0a0a0a; overflow: hidden; }
+        canvas { width: 100vw; height: 100vh; display: block; }
+    </style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+
+<script>
+const canvas = document.getElementById('glcanvas');
+const ctx = canvas.getContext('webgl');
+
+if (!ctx) {
+    console.warn('WebGL unavailable');
+} else {
+    // 1. Resize Handler
+    let resizeTimeout;
+    const handleResize = () => {
+        clearTimeout(resizeTimeout);
+        resizeTimeout = setTimeout(() => {
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = window.innerWidth * dpr;
+            canvas.height = window.innerHeight * dpr;
+            ctx.viewport(0, 0, canvas.width, canvas.height);
+        }, 100);
+    };
+    window.addEventListener('resize', handleResize);
+    handleResize();
+
+    // 2. Shaders
+    const vertShaderSource = `
+      attribute vec2 pos;
+      void main() { 
+        gl_Position = vec4(pos, 0.0, 1.0); 
+      }
+    `;
+
+    const fragShaderSource = `
+      precision highp float;
+      uniform vec2 res;
+      uniform float time;
+      
+      #define PI 3.14159265359
+      #define TAU 6.28318530718
+      
+      mat2 rotate(float angle) {
+        float c = cos(angle);
+        float s = sin(angle);
+        return mat2(c, -s, s, c);
+      }
+      
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+      
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        
+        float a = hash(i);
+        float b = hash(i + vec2(1.0, 0.0));
+        float c = hash(i + vec2(0.0, 1.0));
+        float d = hash(i + vec2(1.0, 1.0));
+        
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      
+      void main() {
+        vec2 uv = (gl_FragCoord.xy - 0.5 * res) / min(res.x, res.y);
+        float radius = length(uv);
+        float angle = atan(uv.y, uv.x);
+        
+        float depth = 1.0 / (radius + 0.1);
+        float depthMotion = time * 0.4;
+        
+        float twist = depth * 0.3 - depthMotion;
+        angle += twist;
+        
+        float ring1 = sin(depth * 8.0 - time * 1.5);
+        float ring2 = sin(depth * 15.0 + angle * 4.0 - time * 2.0);
+        float ring3 = cos(depth * 25.0 - angle * 8.0 + time * 1.2);
+        
+        float pattern = (ring1 + ring2 * 0.5 + ring3 * 0.3) / 1.8;
+        float texNoise = noise(vec2(angle * 10.0, depth * 5.0 - time * 0.5));
+        pattern += texNoise * 0.15;
+        
+        float segments = sin(angle * 12.0 + depth * 3.0 - time * 0.8);
+        pattern += segments * 0.2;
+        
+        vec3 baseColor = vec3(
+          0.5 + 0.5 * sin(time * 0.3 + depth * 0.5),
+          0.5 + 0.5 * sin(time * 0.4 + depth * 0.7 + PI / 3.0),
+          0.5 + 0.5 * sin(time * 0.5 + depth * 0.9 + 2.0 * PI / 3.0)
+        );
+        
+        float brightness = pattern * 0.5 + 0.5;
+        vec3 tunnelColor = baseColor * brightness;
+        
+        float fog = exp(-radius * 1.2);
+        tunnelColor *= fog;
+        
+        float centerGlow = 1.0 - smoothstep(0.0, 0.8, radius);
+        centerGlow = pow(centerGlow, 3.0);
+        tunnelColor += baseColor * centerGlow * 0.4;
+        
+        float edge = smoothstep(1.5, 0.5, radius);
+        tunnelColor *= edge;
+        
+        vec3 finalColor = pow(tunnelColor, vec3(0.85));
+        gl_FragColor = vec4(finalColor, 1.0);
+      }
+    `;
+
+    // 3. Compilation Helper
+    const compileShader = (type, src) => {
+      const shader = ctx.createShader(type);
+      ctx.shaderSource(shader, src);
+      ctx.compileShader(shader);
+      if (!ctx.getShaderParameter(shader, ctx.COMPILE_STATUS)) {
+        console.error(`Shader compilation failed: ${ctx.getShaderInfoLog(shader)}`);
+        ctx.deleteShader(shader);
+        return null;
+      }
+      return shader;
+    };
+
+    // 4. Build Program
+    const vs = compileShader(ctx.VERTEX_SHADER, vertShaderSource);
+    const fs = compileShader(ctx.FRAGMENT_SHADER, fragShaderSource);
+
+    if (vs && fs) {
+        const prog = ctx.createProgram();
+        ctx.attachShader(prog, vs);
+        ctx.attachShader(prog, fs);
+        ctx.linkProgram(prog);
+
+        if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
+            console.error('Program link failed:', ctx.getProgramInfoLog(prog));
+        } else {
+            ctx.useProgram(prog);
+
+            // 5. Geometry
+            const verts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+            const buf = ctx.createBuffer();
+            ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
+            ctx.bufferData(ctx.ARRAY_BUFFER, verts, ctx.STATIC_DRAW);
+
+            const posLoc = ctx.getAttribLocation(prog, 'pos');
+            ctx.enableVertexAttribArray(posLoc);
+            ctx.vertexAttribPointer(posLoc, 2, ctx.FLOAT, false, 0, 0);
+
+            // 6. Uniforms & Loop
+            const resLoc = ctx.getUniformLocation(prog, 'res');
+            const timeLoc = ctx.getUniformLocation(prog, 'time');
+            const startTime = Date.now();
+
+            const draw = () => {
+                const elapsed = (Date.now() - startTime) * 0.001;
+                ctx.uniform2f(resLoc, canvas.width, canvas.height);
+                ctx.uniform1f(timeLoc, elapsed);
+                ctx.drawArrays(ctx.TRIANGLE_STRIP, 0, 4);
+                requestAnimationFrame(draw);
+            };
+            draw();
+        }
+    }
+}
+</script>
+</body>
+</html>
